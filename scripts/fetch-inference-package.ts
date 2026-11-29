@@ -129,7 +129,7 @@ function writeAssetModule(goldenCount: number): void {
     ...requires,
     '  ],',
     '  p1: {',
-    "    exifOrient6: require('./p1/exif_orient6_96x64.png'),",
+    "    exifOrient6: require('./p1/exif_orient6_96x64.bin'),",
     '  },',
     '};',
     'export default asset;',
@@ -185,9 +185,12 @@ async function fetchPackage(token: string): Promise<void> {
   });
   const p1Entries = Object.entries(P1_IMAGE_SHA256);
   await pooled(p1Entries, async ([name, digest]) => {
+    // PNG w drawable przechodzi przez AAPT2 crunchPngs i traci chunk eXIf.
+    // Rozszerzenie .bin trafia do res/raw i zachowuje bajty do sprawdzenia P1 EXIF.
+    const outName = name === 'exif_orient6_96x64.png' ? 'exif_orient6_96x64.bin' : name;
     await ensureFile(
       token,
-      path.join(OUT, 'p1', name),
+      path.join(OUT, 'p1', outName),
       modelResolveUrl(`fixtures/p1/images/${name}`),
       `fixtures/p1/images/${name}`,
       digest,

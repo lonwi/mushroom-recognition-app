@@ -1,0 +1,251 @@
+diff --git a/cpp/HybridTfliteModel.cpp b/cpp/HybridTfliteModel.cpp
+index 1a7a3c410e5922d85822c81ea7e0eed620420800..5456106c234eea6754a5233485159b3dfbb37989 100644
+--- a/cpp/HybridTfliteModel.cpp
++++ b/cpp/HybridTfliteModel.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <NitroModules/ArrayBuffer.hpp>
+ #include <NitroModules/Promise.hpp>
++#include <cstdio>
+ #include <string>
+ 
+ #if defined(ANDROID)
+@@ -15,16 +16,59 @@
+ 
+ namespace margelo::nitro::tflite {
+ 
++void TfliteErrorBuffer::append(const char* format, va_list args) {
++  va_list argsCopy;
++  va_copy(argsCopy, args);
++  int needed = std::vsnprintf(nullptr, 0, format, argsCopy);
++  va_end(argsCopy);
++  if (needed <= 0) {
++    return;
++  }
++  std::string formatted(static_cast<size_t>(needed) + 1, '\0');
++  std::vsnprintf(formatted.data(), formatted.size(), format, args);
++  formatted.resize(static_cast<size_t>(needed));
++  std::lock_guard<std::mutex> lock(mutex);
++  if (messages.size() > 2048) {
++    return;
++  }
++  if (!messages.empty()) {
++    messages += "; ";
++  }
++  messages += formatted;
++}
++
++std::string TfliteErrorBuffer::take() {
++  std::lock_guard<std::mutex> lock(mutex);
++  std::string out = std::move(messages);
++  messages.clear();
++  return out;
++}
++
++void TfliteErrorBuffer::clear() {
++  std::lock_guard<std::mutex> lock(mutex);
++  messages.clear();
++}
++
+ HybridTfliteModel::HybridTfliteModel(TfLiteInterpreter* interpreter,
+                                      std::shared_ptr<ArrayBuffer> modelData,
+-                                     std::vector<TensorflowModelDelegate> delegates)
++                                     std::vector<TensorflowModelDelegate> delegates,
++                                     std::shared_ptr<TfliteErrorBuffer> errorBuffer)
+     : HybridObject(TAG), _interpreter(interpreter), _delegates(std::move(delegates)),
+-      _modelData(modelData) {
++      _modelData(modelData), _errorBuffer(std::move(errorBuffer)) {
++  if (_errorBuffer) {
++    _errorBuffer->clear();
++  }
+   TfLiteStatus status = TfLiteInterpreterAllocateTensors(_interpreter);
+   if (status != kTfLiteOk) {
++    std::string detail = _errorBuffer ? _errorBuffer->take() : "";
++    if (_interpreter != nullptr) {
++      TfLiteInterpreterDelete(_interpreter);
++      _interpreter = nullptr;
++    }
+     throw std::runtime_error(
+         "TFLite: Failed to allocate memory for input/output tensors! Status: " +
+-        tfLiteStatusToString(status));
++        tfLiteStatusToString(status) +
++        (detail.empty() ? "" : " | LiteRT: " + detail));
+   }
+ }
+ 
+@@ -33,6 +77,7 @@ HybridTfliteModel::~HybridTfliteModel() {
+     TfLiteInterpreterDelete(_interpreter);
+     _interpreter = nullptr;
+   }
++  _errorBuffer.reset();
+   // _modelData (shared_ptr<ArrayBuffer>) is automatically freed
+ }
+ 
+@@ -85,17 +130,38 @@ std::vector<Tensor> HybridTfliteModel::getOutputs() {
+ }
+ 
+ void HybridTfliteModel::copyInputBuffers(const std::vector<std::shared_ptr<ArrayBuffer>>& input) {
+-  size_t inputCount = TfLiteInterpreterGetInputTensorCount(_interpreter);
++  if (_errorBuffer) {
++    _errorBuffer->clear();
++  }
++  int rawInputCount = TfLiteInterpreterGetInputTensorCount(_interpreter);
++  size_t inputCount = rawInputCount > 0 ? static_cast<size_t>(rawInputCount) : 0;
+   if (input.size() != inputCount) [[unlikely]] {
+     throw std::runtime_error("TFLite: Input array size (" + std::to_string(input.size()) +
+                              ") does not match input tensor count (" + std::to_string(inputCount) +
+                              ")!");
+   }
+ 
+-  for (int32_t i = 0; i < inputCount; i++) {
+-    TfLiteTensor* tensor = TfLiteInterpreterGetInputTensor(_interpreter, i);
++  for (size_t i = 0; i < inputCount; i++) {
++    TfLiteTensor* tensor = TfLiteInterpreterGetInputTensor(_interpreter, static_cast<int32_t>(i));
++    if (tensor == nullptr) [[unlikely]] {
++      throw std::runtime_error("TFLite: Failed to get input tensor " + std::to_string(i) + "!");
++    }
+     const std::shared_ptr<ArrayBuffer>& buffer = input[i];
+-    TfLiteTensorCopyFromBuffer(tensor, buffer->data(), buffer->size());
++    size_t expectedBytes = TfLiteTensorByteSize(tensor);
++    if (buffer->size() != expectedBytes) [[unlikely]] {
++      throw std::runtime_error("TFLite: Input tensor " + std::to_string(i) + " (" +
++                               std::string(TfLiteTensorName(tensor)) + ") expects " +
++                               std::to_string(expectedBytes) + " bytes, got " +
++                               std::to_string(buffer->size()) + " bytes!");
++    }
++    TfLiteStatus copyStatus = TfLiteTensorCopyFromBuffer(tensor, buffer->data(), buffer->size());
++    if (copyStatus != kTfLiteOk) [[unlikely]] {
++      std::string detail = _errorBuffer ? _errorBuffer->take() : "";
++      throw std::runtime_error("TFLite: Failed to copy input buffer for tensor " +
++                               std::to_string(i) + "! Status: " +
++                               tfLiteStatusToString(copyStatus) +
++                               (detail.empty() ? "" : " | LiteRT: " + detail));
++    }
+   }
+ }
+ 
+@@ -139,8 +205,10 @@ std::vector<std::shared_ptr<ArrayBuffer>> HybridTfliteModel::copyOutputBuffers()
+ void HybridTfliteModel::invoke() {
+   TfLiteStatus status = TfLiteInterpreterInvoke(_interpreter);
+   if (status != kTfLiteOk) {
++    std::string detail = _errorBuffer ? _errorBuffer->take() : "";
+     throw std::runtime_error("TFLite: Failed to run TFLite Model! Status: " +
+-                             tfLiteStatusToString(status));
++                             tfLiteStatusToString(status) +
++                             (detail.empty() ? "" : " | LiteRT: " + detail));
+   }
+ }
+ 
+diff --git a/cpp/HybridTfliteModel.hpp b/cpp/HybridTfliteModel.hpp
+index 8276520ee7b3812079be87f5686cc41f403f3372..69979e1cb3d33130392d789bef32bec7fb2c0649 100644
+--- a/cpp/HybridTfliteModel.hpp
++++ b/cpp/HybridTfliteModel.hpp
+@@ -1,9 +1,12 @@
+ #pragma once
+ 
+ #include "HybridTfliteModelSpec.hpp"
++#include <cstdarg>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <unordered_map>
++#include <utility>
+ 
+ #if defined(ANDROID)
+ #include <tflite/c/c_api.h>
+@@ -15,10 +18,20 @@
+ 
+ namespace margelo::nitro::tflite {
+ 
++struct TfliteErrorBuffer {
++  std::mutex mutex;
++  std::string messages;
++
++  void append(const char* format, va_list args);
++  std::string take();
++  void clear();
++};
++
+ class HybridTfliteModel : public HybridTfliteModelSpec {
+ public:
+   explicit HybridTfliteModel(TfLiteInterpreter* interpreter, std::shared_ptr<ArrayBuffer> modelData,
+-                             std::vector<TensorflowModelDelegate> delegates);
++                             std::vector<TensorflowModelDelegate> delegates,
++                             std::shared_ptr<TfliteErrorBuffer> errorBuffer = nullptr);
+   ~HybridTfliteModel();
+ 
+   // Properties (from HybridTfliteModelSpec)
+@@ -42,6 +55,7 @@ private:
+   TfLiteInterpreter* _interpreter = nullptr;
+   std::vector<TensorflowModelDelegate> _delegates;
+   std::shared_ptr<ArrayBuffer> _modelData;
++  std::shared_ptr<TfliteErrorBuffer> _errorBuffer;
+   std::unordered_map<std::string, std::shared_ptr<ArrayBuffer>> _outputBuffers;
+ };
+ 
+diff --git a/cpp/HybridTfliteModule.cpp b/cpp/HybridTfliteModule.cpp
+index 38c82d153cfc7123357452550b4d61137a0057ea..164d2696159565d848aec608cc98e07e1da5514f 100644
+--- a/cpp/HybridTfliteModule.cpp
++++ b/cpp/HybridTfliteModule.cpp
+@@ -30,16 +30,29 @@ TfLiteDelegate* getDelegate(TensorflowModelDelegate delegateType) {
+                            "\"!");
+ }
+ 
++static void reportTfLiteError(void* userData, const char* format, va_list args) {
++  auto* collector = static_cast<TfliteErrorBuffer*>(userData);
++  if (collector != nullptr) {
++    collector->append(format, args);
++  }
++}
++
+ std::shared_ptr<HybridTfliteModelSpec>
+ HybridTfliteModule::createModel(const std::shared_ptr<ArrayBuffer>& modelData,
+                                 const std::vector<TensorflowModelDelegate>& delegates) {
+-  TfLiteModel* model = TfLiteModelCreate(modelData->data(), modelData->size());
++  auto errorBuffer = std::make_shared<TfliteErrorBuffer>();
++  TfLiteModel* model = TfLiteModelCreateWithErrorReporter(
++      modelData->data(), modelData->size(), reportTfLiteError, errorBuffer.get());
+   if (model == nullptr) {
+-    throw std::runtime_error("Failed to create TFLite model from data!");
++    std::string detail = errorBuffer->take();
++    throw std::runtime_error(detail.empty()
++                                 ? "Failed to create TFLite model from data!"
++                                 : "Failed to create TFLite model from data! LiteRT: " + detail);
+   }
+ 
+   // Configure interpreter via options
+   TfLiteInterpreterOptions* options = TfLiteInterpreterOptionsCreate();
++  TfLiteInterpreterOptionsSetErrorReporter(options, reportTfLiteError, errorBuffer.get());
+ 
+   // Add all hardware accelerated delegates (e.g. GPU, NPU, ...)
+   // if any. The default CPU delegate will always be available.
+@@ -57,11 +70,14 @@ HybridTfliteModule::createModel(const std::shared_ptr<ArrayBuffer>& modelData,
+   TfLiteModelDelete(model);
+ 
+   if (interpreter == nullptr) {
+-    throw std::runtime_error("Failed to create TFLite interpreter!");
++    std::string detail = errorBuffer->take();
++    throw std::runtime_error(detail.empty()
++                                 ? "Failed to create TFLite interpreter!"
++                                 : "Failed to create TFLite interpreter! LiteRT: " + detail);
+   }
+ 
+   // Wrap in HybridTfliteModel — stores shared_ptr<ArrayBuffer> to keep model data bytes alive
+-  return std::make_shared<HybridTfliteModel>(interpreter, modelData, delegates);
++  return std::make_shared<HybridTfliteModel>(interpreter, modelData, delegates, errorBuffer);
+ }
+ 
+ } // namespace margelo::nitro::tflite
+diff --git a/cpp/TfliteHelpers.cpp b/cpp/TfliteHelpers.cpp
+index 9f931f93a3f9bf9fb801980fca5ed8a59bd6b8f1..30f5a8880126b081b99ac7b314958ecae2fea71d 100644
+--- a/cpp/TfliteHelpers.cpp
++++ b/cpp/TfliteHelpers.cpp
+@@ -93,6 +93,8 @@ size_t getTFLTensorDataTypeSize(TfLiteType dataType) {
+   switch (dataType) {
+     case kTfLiteBool:
+       return sizeof(bool);
++    case kTfLiteFloat16:
++      return sizeof(uint16_t);
+     case kTfLiteFloat32:
+       return sizeof(float32_t);
+     case kTfLiteInt32:

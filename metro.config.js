@@ -15,7 +15,7 @@ const inferenceAssetsEnabled =
 
 const config = withNativeWind(getDefaultConfig(__dirname), { input: './global.css' });
 
-for (const ext of ['db', 'wasm', 'tflite', 'jsonl']) {
+for (const ext of ['db', 'wasm', 'tflite', 'jsonl', 'bin']) {
   if (!config.resolver.assetExts.includes(ext)) {
     config.resolver.assetExts.push(ext);
   }

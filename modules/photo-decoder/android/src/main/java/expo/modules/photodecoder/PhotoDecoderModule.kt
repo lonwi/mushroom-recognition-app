@@ -38,6 +38,14 @@ internal class PhotoDecoderException(code: String, message: String) :
 
 internal data class PlannedSize(val width: Int, val height: Int, val scaled: Boolean)
 
+internal data class ImageBounds(val width: Int, val height: Int, val mimeType: String?)
+
+internal fun needsManualExifForMime(mimeType: String?, orientation: Int): Boolean {
+  return mimeType == "image/png" &&
+    orientation != ExifInterface.ORIENTATION_NORMAL &&
+    orientation != ExifInterface.ORIENTATION_UNDEFINED
+}
+
 internal fun chooseInSampleSize(width: Int, height: Int, minShortSide: Int): Int {
   val shortSide = min(width, height)
   if (shortSide <= minShortSide) return 1
@@ -152,7 +160,7 @@ private fun readOrientation(context: Context, uri: Uri): Int {
   }
 }
 
-private fun readBounds(context: Context, uri: Uri): Pair<Int, Int> {
+private fun readBounds(context: Context, uri: Uri): ImageBounds {
   openStream(context, uri).use { stream ->
     val options =
       BitmapFactory.Options().apply {
@@ -163,7 +171,7 @@ private fun readBounds(context: Context, uri: Uri): Pair<Int, Int> {
     if (options.outWidth <= 0 || options.outHeight <= 0) {
       throw PhotoDecoderException("empty", "Dekoder nie odczytał wymiarów zdjęcia.")
     }
-    return options.outWidth to options.outHeight
+    return ImageBounds(options.outWidth, options.outHeight, options.outMimeType)
   }
 }
 
@@ -282,7 +290,10 @@ private fun decodePhotoBody(context: Context, rawUri: String, minShortSide: Int)
   }
   val uri = parseUri(rawUri)
   val orientation = readOrientation(context, uri)
-  val (sourceWidth, sourceHeight) = readBounds(context, uri)
+  val bounds = readBounds(context, uri)
+  val sourceWidth = bounds.width
+  val sourceHeight = bounds.height
+  val forceBitmapFactoryForPngExif = needsManualExifForMime(bounds.mimeType, orientation)
   val peak = Peak()
   var bitmap: Bitmap? = null
   var oriented: Bitmap? = null
@@ -290,7 +301,7 @@ private fun decodePhotoBody(context: Context, rawUri: String, minShortSide: Int)
     var sampleSize = 1
     var usedTarget = false
     var fromImageDecoder = false
-    if (Build.VERSION.SDK_INT >= 28) {
+    if (Build.VERSION.SDK_INT >= 28 && !forceBitmapFactoryForPngExif) {
       try {
         val decoded = decodeWithImageDecoder(context, uri, minShortSide)
         bitmap = decoded.first
