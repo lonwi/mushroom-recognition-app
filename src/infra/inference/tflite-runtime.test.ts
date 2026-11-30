@@ -8,6 +8,7 @@ function makeModel(options: {
   inputs: Tensor[];
   outputs: Tensor[];
   run: (buffers: ArrayBuffer[]) => Promise<ArrayBuffer[]>;
+  dispose?: () => void;
 }): TensorflowModel {
   return {
     name: 'TfliteModel',
@@ -17,7 +18,7 @@ function makeModel(options: {
     runSync: () => [],
     run: options.run,
     equals: () => false,
-    dispose: () => {},
+    dispose: options.dispose ?? (() => {}),
   };
 }
 
@@ -142,4 +143,94 @@ test('dopisuje sygnaturę tensorów do błędu z LiteRT', async () => {
   await expect(runCpuModel(new Float32Array(3))).rejects.toThrow(
     /Status: error \[in=\[args_0:float32@1x1x1x3\], out=\[logits:float32@1x66\], delegates=cpu; inputBytes=12\]/,
   );
+});
+
+test('współdzieli obietnicę dla tego samego URI i zwalnia nieaktualny model przy wyścigu', async () => {
+  const loadMock = loadTensorflowModel as jest.Mock;
+  loadMock.mockReset();
+
+  let resolveA!: (model: TensorflowModel) => void;
+  let resolveB!: (model: TensorflowModel) => void;
+  const disposeA = jest.fn();
+  const disposeB = jest.fn();
+
+  const modelA = makeModel({
+    inputs: [{ name: 'a', dataType: 'float32', shape: [1, 1, 1, 3] }],
+    outputs: [{ name: 'outA', dataType: 'float32', shape: [1, 2] }],
+    run: jest.fn(async () => [Float32Array.from([1, 2]).buffer]),
+    dispose: disposeA,
+  });
+  const modelB = makeModel({
+    inputs: [{ name: 'b', dataType: 'float32', shape: [1, 1, 1, 3] }],
+    outputs: [{ name: 'outB', dataType: 'float32', shape: [1, 2] }],
+    run: jest.fn(async () => [Float32Array.from([3, 4]).buffer]),
+    dispose: disposeB,
+  });
+
+  loadMock
+    .mockImplementationOnce(
+      () =>
+        new Promise<TensorflowModel>((resolve) => {
+          resolveA = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise<TensorflowModel>((resolve) => {
+          resolveB = resolve;
+        }),
+    );
+
+  const uriA = `file:///data/user/0/app/cache/model-${nextModelId++}.tflite`;
+  const uriB = `file:///data/user/0/app/cache/model-${nextModelId++}.tflite`;
+
+  const pA1 = loadCpuModel(uriA);
+  const pA2 = loadCpuModel(uriA);
+  expect(loadMock).toHaveBeenCalledTimes(1);
+
+  const pB = loadCpuModel(uriB);
+  expect(loadMock).toHaveBeenCalledTimes(2);
+
+  resolveB(modelB);
+  await pB;
+  expect(disposeB).not.toHaveBeenCalled();
+
+  resolveA(modelA);
+  await expect(pA1).rejects.toThrow(/zastąpione nowszym żądaniem/);
+  await expect(pA2).rejects.toThrow(/zastąpione nowszym żądaniem/);
+  expect(disposeA).toHaveBeenCalledTimes(1);
+
+  const result = await runCpuModel(new Float32Array(3));
+  expect(Array.from(result)).toEqual([3, 4]);
+});
+
+test('runCpuModel używa tej samej instancji modelu mimo przeładowania w trakcie run()', async () => {
+  let releaseRun!: () => void;
+  const disposeOld = jest.fn();
+  const oldModel = makeModel({
+    inputs: [{ name: 'old', dataType: 'float32', shape: [1, 1, 1, 3] }],
+    outputs: [{ name: 'outOld', dataType: 'float16', shape: [1, 2] }],
+    run: jest.fn(
+      () =>
+        new Promise<ArrayBuffer[]>((resolve) => {
+          releaseRun = () => resolve([new Uint16Array([0x3c00, 0x4000]).buffer]);
+        }),
+    ),
+    dispose: disposeOld,
+  });
+  const newModel = makeModel({
+    inputs: [{ name: 'new', dataType: 'float32', shape: [1, 1, 1, 3] }],
+    outputs: [{ name: 'outNew', dataType: 'float32', shape: [1, 4] }],
+    run: jest.fn(async () => [Float32Array.from([9, 8, 7, 6]).buffer]),
+  });
+
+  await loadFreshRuntime(oldModel);
+  const runPromise = runCpuModel(new Float32Array(3));
+
+  await loadFreshRuntime(newModel);
+  expect(disposeOld).toHaveBeenCalledTimes(1);
+
+  releaseRun();
+  const logits = await runPromise;
+  expect(Array.from(logits)).toEqual([1, 2]);
 });

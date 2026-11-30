@@ -9,7 +9,8 @@ import { selectBundledFileUri } from '@/infra/inference/bundled-asset-uri';
  */
 let loaded: TensorflowModel | null = null;
 let loadedUri: string | null = null;
-let loading: { uri: string; promise: Promise<TensorflowModel> } | null = null;
+let latestLoadId = 0;
+let loading: { id: number; uri: string; promise: Promise<TensorflowModel> } | null = null;
 
 const FLOAT32_SCRATCH = new Float32Array(1);
 const UINT32_SCRATCH = new Uint32Array(FLOAT32_SCRATCH.buffer);
@@ -158,40 +159,50 @@ export async function loadCpuModel(fileUri: string): Promise<void> {
   if (!uri) {
     throw new Error(`Model wymaga ścieżki file://, dostał: ${fileUri}`);
   }
-  if (loaded && loadedUri === uri) return;
-  if (!loading || loading.uri !== uri) {
-    if (loaded) {
-      loaded.dispose();
-      loaded = null;
-      loadedUri = null;
+  if (loaded && loadedUri === uri) {
+    if (loading && loading.uri !== uri) {
+      latestLoadId += 1;
+      loading = null;
     }
+    return;
+  }
+  if (!loading || loading.uri !== uri) {
+    const requestId = ++latestLoadId;
     const pending = loadTensorflowModel({ url: uri }, [])
       .then((model) => {
+        if (requestId !== latestLoadId) {
+          model.dispose();
+          throw new Error(`Ładowanie modelu zostało zastąpione nowszym żądaniem (${uri}).`);
+        }
+        if (loaded && loaded !== model) {
+          loaded.dispose();
+        }
         loaded = model;
         loadedUri = uri;
-        if (loading?.uri === uri) loading = null;
+        if (loading?.id === requestId) loading = null;
         return model;
       })
       .catch((error: unknown) => {
-        if (loading?.uri === uri) loading = null;
+        if (loading?.id === requestId) loading = null;
         throw error;
       });
-    loading = { uri, promise: pending };
+    loading = { id: requestId, uri, promise: pending };
   }
   await loading.promise;
 }
 
 export async function runCpuModel(input: Float32Array): Promise<Float32Array> {
-  if (!loaded) throw new Error('Model nie jest załadowany.');
-  const buffer = prepareInputBuffer(input, loaded);
+  const model = loaded;
+  if (!model) throw new Error('Model nie jest załadowany.');
+  const buffer = prepareInputBuffer(input, model);
   let outputs: ArrayBuffer[];
   try {
-    outputs = await loaded.run([buffer]);
+    outputs = await model.run([buffer]);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`${detail} [${modelSignature(loaded)}; inputBytes=${buffer.byteLength}]`);
+    throw new Error(`${detail} [${modelSignature(model)}; inputBytes=${buffer.byteLength}]`);
   }
   const first = outputs[0];
-  if (!first) throw new Error(`Model nie zwrócił logitów (${modelSignature(loaded)}).`);
-  return extractOutputLogits(first, loaded);
+  if (!first) throw new Error(`Model nie zwrócił logitów (${modelSignature(model)}).`);
+  return extractOutputLogits(first, model);
 }
