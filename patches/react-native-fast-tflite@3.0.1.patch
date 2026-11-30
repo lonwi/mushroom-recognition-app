@@ -1,20 +1,155 @@
+diff --git a/android/src/main/java/com/margelo/nitro/tflite/CpuInterpreterHelper.kt b/android/src/main/java/com/margelo/nitro/tflite/CpuInterpreterHelper.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd7b3645898cf2eb3a7c959596f1774e0ad25baf
+--- /dev/null
++++ b/android/src/main/java/com/margelo/nitro/tflite/CpuInterpreterHelper.kt
+@@ -0,0 +1,126 @@
++package com.margelo.nitro.tflite
++
++import androidx.annotation.Keep
++import com.facebook.proguard.annotations.DoNotStrip
++import java.io.File
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import org.tensorflow.lite.Interpreter
++import org.tensorflow.lite.Tensor
++
++@Keep
++@DoNotStrip
++class CpuInterpreterHelper private constructor(private val interpreter: Interpreter) {
++  init {
++    interpreter.allocateTensors()
++  }
++
++  private fun typeCode(tensor: Tensor): Int {
++    return when (tensor.dataType().name) {
++      "FLOAT32" -> 1
++      "INT32" -> 2
++      "UINT8" -> 3
++      "INT64" -> 4
++      "STRING" -> 5
++      "BOOL" -> 6
++      "INT16" -> 7
++      "INT8" -> 9
++      "FLOAT16" -> 10
++      "FLOAT64" -> 11
++      else -> 0
++    }
++  }
++
++  @DoNotStrip fun getInputCount(): Int = interpreter.inputTensorCount
++
++  @DoNotStrip fun getOutputCount(): Int = interpreter.outputTensorCount
++
++  @DoNotStrip fun getInputName(index: Int): String = interpreter.getInputTensor(index).name()
++
++  @DoNotStrip fun getInputTypeCode(index: Int): Int = typeCode(interpreter.getInputTensor(index))
++
++  @DoNotStrip fun getInputShape(index: Int): IntArray = interpreter.getInputTensor(index).shape()
++
++  @DoNotStrip fun getInputByteSize(index: Int): Int = interpreter.getInputTensor(index).numBytes()
++
++  @DoNotStrip fun getOutputName(index: Int): String = interpreter.getOutputTensor(index).name()
++
++  @DoNotStrip fun getOutputTypeCode(index: Int): Int = typeCode(interpreter.getOutputTensor(index))
++
++  @DoNotStrip fun getOutputShape(index: Int): IntArray = interpreter.getOutputTensor(index).shape()
++
++  @DoNotStrip
++  @Synchronized
++  fun run(inputs: Array<ByteArray>): Array<ByteArray> {
++    val inputCount = interpreter.inputTensorCount
++    require(inputs.size == inputCount) {
++      "TFLite: Input array size (${inputs.size}) does not match input tensor count ($inputCount)!"
++    }
++    val inputBuffers =
++      Array<Any>(inputCount) { index ->
++        val tensor = interpreter.getInputTensor(index)
++        val expectedBytes = tensor.numBytes()
++        val raw = inputs[index]
++        require(raw.size == expectedBytes) {
++          "TFLite: Input tensor $index (${tensor.name()}) expects $expectedBytes bytes, got ${raw.size} bytes!"
++        }
++        ByteBuffer.allocateDirect(raw.size).order(ByteOrder.nativeOrder()).apply {
++          put(raw)
++          rewind()
++        }
++      }
++
++    val outputCount = interpreter.outputTensorCount
++    val outputBuffers = HashMap<Int, Any>(outputCount)
++    val directOutputs = ArrayList<ByteBuffer>(outputCount)
++    for (index in 0 until outputCount) {
++      val byteSize = interpreter.getOutputTensor(index).numBytes()
++      val buffer = ByteBuffer.allocateDirect(byteSize).order(ByteOrder.nativeOrder())
++      outputBuffers[index] = buffer
++      directOutputs.add(buffer)
++    }
++
++    interpreter.runForMultipleInputsOutputs(inputBuffers, outputBuffers)
++
++    return Array(outputCount) { index ->
++      val buffer = directOutputs[index]
++      buffer.rewind()
++      ByteArray(buffer.remaining()).also { buffer.get(it) }
++    }
++  }
++
++  @DoNotStrip
++  fun close() {
++    interpreter.close()
++  }
++
++  companion object {
++    private fun defaultOptions(): Interpreter.Options {
++      return Interpreter.Options().apply {
++        setUseXNNPACK(false)
++        setNumThreads(4)
++      }
++    }
++
++    @JvmStatic
++    @DoNotStrip
++    fun fromFile(path: String): CpuInterpreterHelper {
++      return CpuInterpreterHelper(Interpreter(File(path), defaultOptions()))
++    }
++
++    @JvmStatic
++    @DoNotStrip
++    fun fromBuffer(buffer: ByteBuffer): CpuInterpreterHelper {
++      val direct =
++        if (buffer.isDirect) {
++          buffer.duplicate().apply { rewind() }
++        } else {
++          val copy = ByteBuffer.allocateDirect(buffer.remaining()).order(ByteOrder.nativeOrder())
++          copy.put(buffer.duplicate())
++          copy.flip()
++          copy
++        }
++      return CpuInterpreterHelper(Interpreter(direct, defaultOptions()))
++    }
++  }
++}
 diff --git a/cpp/HybridTfliteModel.cpp b/cpp/HybridTfliteModel.cpp
-index 1a7a3c410e5922d85822c81ea7e0eed620420800..17cb8695bede0d2c23382d7df586061fa2e0912b 100644
+index 1a7a3c410e5922d85822c81ea7e0eed620420800..5a69fb6d6a083545d640219460740ed284485fc8 100644
 --- a/cpp/HybridTfliteModel.cpp
 +++ b/cpp/HybridTfliteModel.cpp
-@@ -3,9 +3,11 @@
+@@ -3,9 +3,14 @@
  
  #include <NitroModules/ArrayBuffer.hpp>
  #include <NitroModules/Promise.hpp>
 +#include <cstdio>
++#include <cstring>
  #include <string>
++#include <vector>
  
  #if defined(ANDROID)
 +#include <android/log.h>
++#include <fbjni/fbjni.h>
  #include <tflite/c/c_api.h>
  #elif defined(__APPLE__)
  #include <TensorFlowLiteC/TensorFlowLiteC.h>
-@@ -15,16 +17,71 @@
+@@ -15,24 +20,103 @@
  
  namespace margelo::nitro::tflite {
  
@@ -90,7 +225,31 @@ index 1a7a3c410e5922d85822c81ea7e0eed620420800..17cb8695bede0d2c23382d7df586061f
    }
  }
  
-@@ -33,6 +90,7 @@ HybridTfliteModel::~HybridTfliteModel() {
++#if defined(ANDROID)
++HybridTfliteModel::HybridTfliteModel(facebook::jni::global_ref<jobject> javaInterpreter,
++                                     std::shared_ptr<ArrayBuffer> modelData,
++                                     std::vector<TensorflowModelDelegate> delegates)
++    : HybridObject(TAG), _javaInterpreter(std::move(javaInterpreter)),
++      _delegates(std::move(delegates)), _modelData(std::move(modelData)) {}
++#endif
++
+ HybridTfliteModel::~HybridTfliteModel() {
++#if defined(ANDROID)
++  if (_javaInterpreter != nullptr) {
++    facebook::jni::ThreadScope::WithClassLoader([&] {
++      JNIEnv* env = facebook::jni::Environment::current();
++      jclass cls = env->GetObjectClass(_javaInterpreter.get());
++      jmethodID closeMethod = env->GetMethodID(cls, "close", "()V");
++      env->CallVoidMethod(_javaInterpreter.get(), closeMethod);
++      env->DeleteLocalRef(cls);
++      if (env->ExceptionCheck()) {
++        env->ExceptionClear();
++      }
++      _javaInterpreter.reset();
++    });
++  }
++#endif
+   if (_interpreter != nullptr) {
      TfLiteInterpreterDelete(_interpreter);
      _interpreter = nullptr;
    }
@@ -98,7 +257,174 @@ index 1a7a3c410e5922d85822c81ea7e0eed620420800..17cb8695bede0d2c23382d7df586061f
    // _modelData (shared_ptr<ArrayBuffer>) is automatically freed
  }
  
-@@ -85,17 +143,37 @@ std::vector<Tensor> HybridTfliteModel::getOutputs() {
+@@ -40,7 +124,154 @@ std::vector<TensorflowModelDelegate> HybridTfliteModel::getDelegates() {
+   return _delegates;
+ }
+ 
++#if defined(ANDROID)
++namespace {
++
++std::string consumeJniException(JNIEnv* env) {
++  jthrowable throwable = env->ExceptionOccurred();
++  env->ExceptionClear();
++  jclass cls = env->GetObjectClass(throwable);
++  jmethodID toStringMethod = env->GetMethodID(cls, "toString", "()Ljava/lang/String;");
++  auto msgObj = static_cast<jstring>(env->CallObjectMethod(throwable, toStringMethod));
++  std::string message = "LiteRT Java exception";
++  if (msgObj != nullptr) {
++    const char* chars = env->GetStringUTFChars(msgObj, nullptr);
++    if (chars != nullptr) {
++      message = chars;
++      env->ReleaseStringUTFChars(msgObj, chars);
++    }
++    env->DeleteLocalRef(msgObj);
++  }
++  env->DeleteLocalRef(cls);
++  env->DeleteLocalRef(throwable);
++  return message;
++}
++
++std::vector<Tensor> readJavaTensors(const facebook::jni::global_ref<jobject>& helper, bool isInput) {
++  std::vector<Tensor> tensors;
++  std::string error;
++  facebook::jni::ThreadScope::WithClassLoader([&] {
++    JNIEnv* env = facebook::jni::Environment::current();
++    jclass cls = env->GetObjectClass(helper.get());
++    jmethodID countMethod = env->GetMethodID(cls, isInput ? "getInputCount" : "getOutputCount", "()I");
++    jmethodID nameMethod = env->GetMethodID(cls, isInput ? "getInputName" : "getOutputName", "(I)Ljava/lang/String;");
++    jmethodID typeMethod = env->GetMethodID(cls, isInput ? "getInputTypeCode" : "getOutputTypeCode", "(I)I");
++    jmethodID shapeMethod = env->GetMethodID(cls, isInput ? "getInputShape" : "getOutputShape", "(I)[I");
++
++    jint count = env->CallIntMethod(helper.get(), countMethod);
++    if (env->ExceptionCheck()) {
++      error = consumeJniException(env);
++      env->DeleteLocalRef(cls);
++      return;
++    }
++    tensors.reserve(static_cast<size_t>(count));
++    for (jint i = 0; i < count; i++) {
++      auto jName = static_cast<jstring>(env->CallObjectMethod(helper.get(), nameMethod, i));
++      jint typeCode = env->CallIntMethod(helper.get(), typeMethod, i);
++      auto jShape = static_cast<jintArray>(env->CallObjectMethod(helper.get(), shapeMethod, i));
++      if (env->ExceptionCheck()) {
++        error = consumeJniException(env);
++        if (jName) env->DeleteLocalRef(jName);
++        if (jShape) env->DeleteLocalRef(jShape);
++        break;
++      }
++      const char* nameChars = env->GetStringUTFChars(jName, nullptr);
++      std::string name = nameChars ? nameChars : "";
++      if (nameChars) env->ReleaseStringUTFChars(jName, nameChars);
++      env->DeleteLocalRef(jName);
++
++      jsize dimsLen = env->GetArrayLength(jShape);
++      jint* dims = env->GetIntArrayElements(jShape, nullptr);
++      std::vector<double> shape;
++      shape.reserve(static_cast<size_t>(dimsLen));
++      for (jsize d = 0; d < dimsLen; d++) {
++        shape.push_back(static_cast<double>(dims[d]));
++      }
++      env->ReleaseIntArrayElements(jShape, dims, JNI_ABORT);
++      env->DeleteLocalRef(jShape);
++
++      tensors.push_back(Tensor(std::move(name), getTensorDataType(static_cast<TfLiteType>(typeCode)), std::move(shape)));
++    }
++    env->DeleteLocalRef(cls);
++  });
++  if (!error.empty()) {
++    throw std::runtime_error(error);
++  }
++  return tensors;
++}
++
++std::vector<std::vector<uint8_t>> copyInputsToVectors(const std::vector<std::shared_ptr<ArrayBuffer>>& input) {
++  std::vector<std::vector<uint8_t>> copies;
++  copies.reserve(input.size());
++  for (const auto& buf : input) {
++    const uint8_t* ptr = buf->data();
++    size_t sz = buf->size();
++    copies.emplace_back(ptr, ptr + sz);
++  }
++  return copies;
++}
++
++std::vector<std::shared_ptr<ArrayBuffer>>
++runJavaInterpreter(const facebook::jni::global_ref<jobject>& helper,
++                   const std::vector<std::vector<uint8_t>>& rawInputs) {
++  std::vector<std::shared_ptr<ArrayBuffer>> results;
++  std::string error;
++  facebook::jni::ThreadScope::WithClassLoader([&] {
++    JNIEnv* env = facebook::jni::Environment::current();
++    jclass cls = env->GetObjectClass(helper.get());
++    jclass byteArrayCls = env->FindClass("[B");
++    jobjectArray jInputs = env->NewObjectArray(static_cast<jsize>(rawInputs.size()), byteArrayCls, nullptr);
++    for (size_t i = 0; i < rawInputs.size(); i++) {
++      const auto& vec = rawInputs[i];
++      jbyteArray arr = env->NewByteArray(static_cast<jsize>(vec.size()));
++      if (!vec.empty()) {
++        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(vec.size()),
++                                reinterpret_cast<const jbyte*>(vec.data()));
++      }
++      env->SetObjectArrayElement(jInputs, static_cast<jsize>(i), arr);
++      env->DeleteLocalRef(arr);
++    }
++
++    jmethodID runMethod = env->GetMethodID(cls, "run", "([[B)[[B");
++    auto jOutputs = static_cast<jobjectArray>(env->CallObjectMethod(helper.get(), runMethod, jInputs));
++    env->DeleteLocalRef(jInputs);
++    env->DeleteLocalRef(byteArrayCls);
++    env->DeleteLocalRef(cls);
++
++    if (env->ExceptionCheck()) {
++      error = consumeJniException(env);
++      return;
++    }
++
++    jsize outCount = env->GetArrayLength(jOutputs);
++    results.reserve(static_cast<size_t>(outCount));
++    for (jsize i = 0; i < outCount; i++) {
++      auto arr = static_cast<jbyteArray>(env->GetObjectArrayElement(jOutputs, i));
++      jsize len = env->GetArrayLength(arr);
++      std::shared_ptr<ArrayBuffer> outBuf = ArrayBuffer::allocate(static_cast<size_t>(len));
++      if (len > 0) {
++        env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte*>(outBuf->data()));
++      }
++      env->DeleteLocalRef(arr);
++      results.push_back(std::move(outBuf));
++    }
++    env->DeleteLocalRef(jOutputs);
++  });
++  if (!error.empty()) {
++    throw std::runtime_error("TFLite: Failed to run TFLite Model! " + error);
++  }
++  return results;
++}
++
++} // namespace
++#endif
++
+ std::vector<Tensor> HybridTfliteModel::getInputs() {
++#if defined(ANDROID)
++  if (_javaInterpreter != nullptr) {
++    return readJavaTensors(_javaInterpreter, true);
++  }
++#endif
+   int count = TfLiteInterpreterGetInputTensorCount(_interpreter);
+   std::vector<Tensor> tensors;
+   tensors.reserve(count);
+@@ -63,6 +294,11 @@ std::vector<Tensor> HybridTfliteModel::getInputs() {
+ }
+ 
+ std::vector<Tensor> HybridTfliteModel::getOutputs() {
++#if defined(ANDROID)
++  if (_javaInterpreter != nullptr) {
++    return readJavaTensors(_javaInterpreter, false);
++  }
++#endif
+   int count = TfLiteInterpreterGetOutputTensorCount(_interpreter);
+   std::vector<Tensor> tensors;
+   tensors.reserve(count);
+@@ -85,17 +321,37 @@ std::vector<Tensor> HybridTfliteModel::getOutputs() {
  }
  
  void HybridTfliteModel::copyInputBuffers(const std::vector<std::shared_ptr<ArrayBuffer>>& input) {
@@ -140,7 +466,7 @@ index 1a7a3c410e5922d85822c81ea7e0eed620420800..17cb8695bede0d2c23382d7df586061f
    }
  }
  
-@@ -138,9 +216,24 @@ std::vector<std::shared_ptr<ArrayBuffer>> HybridTfliteModel::copyOutputBuffers()
+@@ -138,14 +394,35 @@ std::vector<std::shared_ptr<ArrayBuffer>> HybridTfliteModel::copyOutputBuffers()
  
  void HybridTfliteModel::invoke() {
    TfLiteStatus status = TfLiteInterpreterInvoke(_interpreter);
@@ -167,11 +493,39 @@ index 1a7a3c410e5922d85822c81ea7e0eed620420800..17cb8695bede0d2c23382d7df586061f
    }
  }
  
+ std::vector<std::shared_ptr<ArrayBuffer>>
+ HybridTfliteModel::runSync(const std::vector<std::shared_ptr<ArrayBuffer>>& input) {
++#if defined(ANDROID)
++  if (_javaInterpreter != nullptr) {
++    auto rawInputs = copyInputsToVectors(input);
++    return runJavaInterpreter(_javaInterpreter, rawInputs);
++  }
++#endif
+   copyInputBuffers(input);
+   invoke();
+   return copyOutputBuffers();
+@@ -153,6 +430,16 @@ HybridTfliteModel::runSync(const std::vector<std::shared_ptr<ArrayBuffer>>& inpu
+ 
+ std::shared_ptr<Promise<std::vector<std::shared_ptr<ArrayBuffer>>>>
+ HybridTfliteModel::run(const std::vector<std::shared_ptr<ArrayBuffer>>& input) {
++#if defined(ANDROID)
++  if (_javaInterpreter != nullptr) {
++    auto rawInputs = std::make_shared<std::vector<std::vector<uint8_t>>>(copyInputsToVectors(input));
++    std::shared_ptr<HybridTfliteModel> sharedThis = shared_cast<HybridTfliteModel>();
++    return Promise<std::vector<std::shared_ptr<ArrayBuffer>>>::async(
++        [sharedThis, rawInputs]() -> std::vector<std::shared_ptr<ArrayBuffer>> {
++          return runJavaInterpreter(sharedThis->_javaInterpreter, *rawInputs);
++        });
++  }
++#endif
+   // Copy input buffers on caller (JS) thread first — input ArrayBuffers are
+   // non-owning JS buffers that may be GC'd if we access them async.
+   copyInputBuffers(input);
 diff --git a/cpp/HybridTfliteModel.hpp b/cpp/HybridTfliteModel.hpp
-index 8276520ee7b3812079be87f5686cc41f403f3372..6750d721b2ca76ad60360764ab1ba5ff24ff84c2 100644
+index 8276520ee7b3812079be87f5686cc41f403f3372..3809b294dcc5fe1645b3cb574cc293f180dcb279 100644
 --- a/cpp/HybridTfliteModel.hpp
 +++ b/cpp/HybridTfliteModel.hpp
-@@ -1,9 +1,12 @@
+@@ -1,11 +1,15 @@
  #pragma once
  
  #include "HybridTfliteModelSpec.hpp"
@@ -183,8 +537,11 @@ index 8276520ee7b3812079be87f5686cc41f403f3372..6750d721b2ca76ad60360764ab1ba5ff
 +#include <utility>
  
  #if defined(ANDROID)
++#include <fbjni/fbjni.h>
  #include <tflite/c/c_api.h>
-@@ -15,10 +18,21 @@
+ #elif defined(__APPLE__)
+ #include <TensorFlowLiteC/TensorFlowLiteC.h>
+@@ -15,10 +19,26 @@
  
  namespace margelo::nitro::tflite {
  
@@ -200,15 +557,24 @@ index 8276520ee7b3812079be87f5686cc41f403f3372..6750d721b2ca76ad60360764ab1ba5ff
  class HybridTfliteModel : public HybridTfliteModelSpec {
  public:
    explicit HybridTfliteModel(TfLiteInterpreter* interpreter, std::shared_ptr<ArrayBuffer> modelData,
--                             std::vector<TensorflowModelDelegate> delegates);
 +                             std::vector<TensorflowModelDelegate> delegates,
 +                             std::shared_ptr<TfliteErrorBuffer> errorBuffer = nullptr,
 +                             bool allowDelegateFallback = false);
++#if defined(ANDROID)
++  explicit HybridTfliteModel(facebook::jni::global_ref<jobject> javaInterpreter,
++                             std::shared_ptr<ArrayBuffer> modelData,
+                              std::vector<TensorflowModelDelegate> delegates);
++#endif
    ~HybridTfliteModel();
  
    // Properties (from HybridTfliteModelSpec)
-@@ -42,6 +56,8 @@ private:
+@@ -40,8 +60,13 @@ private:
+ 
+ private:
    TfLiteInterpreter* _interpreter = nullptr;
++#if defined(ANDROID)
++  facebook::jni::global_ref<jobject> _javaInterpreter;
++#endif
    std::vector<TensorflowModelDelegate> _delegates;
    std::shared_ptr<ArrayBuffer> _modelData;
 +  std::shared_ptr<TfliteErrorBuffer> _errorBuffer;
@@ -217,21 +583,25 @@ index 8276520ee7b3812079be87f5686cc41f403f3372..6750d721b2ca76ad60360764ab1ba5ff
  };
  
 diff --git a/cpp/HybridTfliteModule.cpp b/cpp/HybridTfliteModule.cpp
-index 38c82d153cfc7123357452550b4d61137a0057ea..d264f70e3e1d514c909f4d3df20bc1b59b244aae 100644
+index 38c82d153cfc7123357452550b4d61137a0057ea..60beb86f7427895b394b21456c5ec9a346b5f2f2 100644
 --- a/cpp/HybridTfliteModule.cpp
 +++ b/cpp/HybridTfliteModule.cpp
-@@ -3,6 +3,7 @@
+@@ -2,7 +2,9 @@
+ #include "TfliteHelpers.hpp"
  
  #if defined(ANDROID)
++#include <fbjni/fbjni.h>
  #include <tflite/c/c_api.h>
 +#include <tflite/c/c_api_experimental.h>
  #elif defined(__APPLE__)
  #include <TensorFlowLiteC/TensorFlowLiteC.h>
  #else
-@@ -30,16 +31,36 @@ TfLiteDelegate* getDelegate(TensorflowModelDelegate delegateType) {
+@@ -30,19 +32,107 @@ TfLiteDelegate* getDelegate(TensorflowModelDelegate delegateType) {
                             "\"!");
  }
  
+-std::shared_ptr<HybridTfliteModelSpec>
+-HybridTfliteModule::createModel(const std::shared_ptr<ArrayBuffer>& modelData,
 +static void reportTfLiteError(void* userData, const char* format, va_list args) {
 +  auto* collector = static_cast<TfliteErrorBuffer*>(userData);
 +  if (collector != nullptr) {
@@ -239,22 +609,94 @@ index 38c82d153cfc7123357452550b4d61137a0057ea..d264f70e3e1d514c909f4d3df20bc1b5
 +  }
 +}
 +
- std::shared_ptr<HybridTfliteModelSpec>
- HybridTfliteModule::createModel(const std::shared_ptr<ArrayBuffer>& modelData,
++#if defined(ANDROID)
++static std::string describeJniException(JNIEnv* env, jthrowable throwable) {
++  jclass throwableClass = env->GetObjectClass(throwable);
++  jmethodID toStringMethod = env->GetMethodID(throwableClass, "toString", "()Ljava/lang/String;");
++  auto messageObj = static_cast<jstring>(env->CallObjectMethod(throwable, toStringMethod));
++  std::string result = "LiteRT Java exception";
++  if (messageObj != nullptr) {
++    const char* chars = env->GetStringUTFChars(messageObj, nullptr);
++    if (chars != nullptr) {
++      result = chars;
++      env->ReleaseStringUTFChars(messageObj, chars);
++    }
++    env->DeleteLocalRef(messageObj);
++  }
++  env->DeleteLocalRef(throwableClass);
++  return result;
++}
++
++static std::shared_ptr<HybridTfliteModelSpec>
++createAndroidCpuModelFromFile(const std::string& modelPath,
++                              const std::vector<TensorflowModelDelegate>& delegates) {
++  facebook::jni::global_ref<jobject> helperRef;
++  std::string errorMessage;
++  facebook::jni::ThreadScope::WithClassLoader([&] {
++    JNIEnv* env = facebook::jni::Environment::current();
++    auto helperClass = facebook::jni::findClassLocal("com/margelo/nitro/tflite/CpuInterpreterHelper");
++    jmethodID fromFileMethod = env->GetStaticMethodID(
++        helperClass.get(), "fromFile",
++        "(Ljava/lang/String;)Lcom/margelo/nitro/tflite/CpuInterpreterHelper;");
++    jstring jPath = env->NewStringUTF(modelPath.c_str());
++    jobject helperObj = env->CallStaticObjectMethod(helperClass.get(), fromFileMethod, jPath);
++    env->DeleteLocalRef(jPath);
++    if (env->ExceptionCheck()) {
++      jthrowable exc = env->ExceptionOccurred();
++      env->ExceptionClear();
++      errorMessage = describeJniException(env, exc);
++      env->DeleteLocalRef(exc);
++      return;
++    }
++    helperRef = facebook::jni::make_global(helperObj);
++    env->DeleteLocalRef(helperObj);
++  });
++  if (!errorMessage.empty() || helperRef == nullptr) {
++    throw std::runtime_error("Failed to create TFLite model from file! " + errorMessage);
++  }
++  return std::make_shared<HybridTfliteModel>(std::move(helperRef), nullptr, delegates);
++}
++
++static std::shared_ptr<HybridTfliteModelSpec>
++createAndroidCpuModelFromBuffer(const std::shared_ptr<ArrayBuffer>& modelData,
                                  const std::vector<TensorflowModelDelegate>& delegates) {
 -  TfLiteModel* model = TfLiteModelCreate(modelData->data(), modelData->size());
-+  auto errorBuffer = std::make_shared<TfliteErrorBuffer>();
-+  TfLiteModel* model = TfLiteModelCreateWithErrorReporter(
-+      modelData->data(), modelData->size(), reportTfLiteError, errorBuffer.get());
-   if (model == nullptr) {
+-  if (model == nullptr) {
 -    throw std::runtime_error("Failed to create TFLite model from data!");
-+    std::string detail = errorBuffer->take();
-+    throw std::runtime_error(detail.empty()
-+                                 ? "Failed to create TFLite model from data!"
-+                                 : "Failed to create TFLite model from data! LiteRT: " + detail);
++  facebook::jni::global_ref<jobject> helperRef;
++  std::string errorMessage;
++  facebook::jni::ThreadScope::WithClassLoader([&] {
++    JNIEnv* env = facebook::jni::Environment::current();
++    auto helperClass = facebook::jni::findClassLocal("com/margelo/nitro/tflite/CpuInterpreterHelper");
++    jmethodID fromBufferMethod = env->GetStaticMethodID(
++        helperClass.get(), "fromBuffer",
++        "(Ljava/nio/ByteBuffer;)Lcom/margelo/nitro/tflite/CpuInterpreterHelper;");
++    jobject directBuf =
++        env->NewDirectByteBuffer(modelData->data(), static_cast<jlong>(modelData->size()));
++    jobject helperObj = env->CallStaticObjectMethod(helperClass.get(), fromBufferMethod, directBuf);
++    env->DeleteLocalRef(directBuf);
++    if (env->ExceptionCheck()) {
++      jthrowable exc = env->ExceptionOccurred();
++      env->ExceptionClear();
++      errorMessage = describeJniException(env, exc);
++      env->DeleteLocalRef(exc);
++      return;
++    }
++    helperRef = facebook::jni::make_global(helperObj);
++    env->DeleteLocalRef(helperObj);
++  });
++  if (!errorMessage.empty() || helperRef == nullptr) {
++    throw std::runtime_error("Failed to create TFLite model from data! " + errorMessage);
    }
++  return std::make_shared<HybridTfliteModel>(std::move(helperRef), modelData, delegates);
++}
++#endif
  
-   // Configure interpreter via options
+-  // Configure interpreter via options
++static std::shared_ptr<HybridTfliteModelSpec>
++createInterpreterModel(TfLiteModel* model, const std::shared_ptr<ArrayBuffer>& modelData,
++                       const std::vector<TensorflowModelDelegate>& delegates,
++                       const std::shared_ptr<TfliteErrorBuffer>& errorBuffer) {
    TfLiteInterpreterOptions* options = TfLiteInterpreterOptionsCreate();
 +  TfLiteInterpreterOptionsSetErrorReporter(options, reportTfLiteError, errorBuffer.get());
 +  bool allowDelegateFallback = false;
@@ -265,9 +707,19 @@ index 38c82d153cfc7123357452550b4d61137a0057ea..d264f70e3e1d514c909f4d3df20bc1b5
 +  }
 +#endif
  
-   // Add all hardware accelerated delegates (e.g. GPU, NPU, ...)
-   // if any. The default CPU delegate will always be available.
-@@ -57,11 +78,15 @@ HybridTfliteModule::createModel(const std::shared_ptr<ArrayBuffer>& modelData,
+-  // Add all hardware accelerated delegates (e.g. GPU, NPU, ...)
+-  // if any. The default CPU delegate will always be available.
+   for (const TensorflowModelDelegate& delegateType : delegates) {
+     TfLiteDelegate* delegate = getDelegate(delegateType);
+     TfLiteInterpreterOptionsAddDelegate(options, delegate);
+@@ -50,18 +140,58 @@ HybridTfliteModule::createModel(const std::shared_ptr<ArrayBuffer>& modelData,
+ 
+   TfLiteInterpreter* interpreter = TfLiteInterpreterCreate(model, options);
+ 
+-  // Options and model object can be deleted immediately after interpreter creation.
+-  // (per TFLite C API docs — the model_data buffer must still outlive the interpreter,
+-  // which is handled by _modelData shared_ptr in HybridTfliteModel)
+   TfLiteInterpreterOptionsDelete(options);
    TfLiteModelDelete(model);
  
    if (interpreter == nullptr) {
@@ -278,11 +730,65 @@ index 38c82d153cfc7123357452550b4d61137a0057ea..d264f70e3e1d514c909f4d3df20bc1b5
 +                                 : "Failed to create TFLite interpreter! LiteRT: " + detail);
    }
  
-   // Wrap in HybridTfliteModel — stores shared_ptr<ArrayBuffer> to keep model data bytes alive
+-  // Wrap in HybridTfliteModel — stores shared_ptr<ArrayBuffer> to keep model data bytes alive
 -  return std::make_shared<HybridTfliteModel>(interpreter, modelData, delegates);
 +  return std::make_shared<HybridTfliteModel>(interpreter, modelData, delegates, errorBuffer,
 +                                             allowDelegateFallback);
++}
++
++std::shared_ptr<HybridTfliteModelSpec>
++HybridTfliteModule::createModel(const std::shared_ptr<ArrayBuffer>& modelData,
++                                const std::vector<TensorflowModelDelegate>& delegates) {
++#if defined(ANDROID)
++  if (delegates.empty()) {
++    return createAndroidCpuModelFromBuffer(modelData, delegates);
++  }
++#endif
++  auto errorBuffer = std::make_shared<TfliteErrorBuffer>();
++  TfLiteModel* model = TfLiteModelCreateWithErrorReporter(
++      modelData->data(), modelData->size(), reportTfLiteError, errorBuffer.get());
++  if (model == nullptr) {
++    std::string detail = errorBuffer->take();
++    throw std::runtime_error(detail.empty()
++                                 ? "Failed to create TFLite model from data!"
++                                 : "Failed to create TFLite model from data! LiteRT: " + detail);
++  }
++  return createInterpreterModel(model, modelData, delegates, errorBuffer);
++}
++
++std::shared_ptr<HybridTfliteModelSpec>
++HybridTfliteModule::createModelFromFile(const std::string& modelPath,
++                                        const std::vector<TensorflowModelDelegate>& delegates) {
++#if defined(ANDROID)
++  if (delegates.empty()) {
++    return createAndroidCpuModelFromFile(modelPath, delegates);
++  }
++#endif
++  auto errorBuffer = std::make_shared<TfliteErrorBuffer>();
++  TfLiteModel* model = TfLiteModelCreateFromFileWithErrorReporter(
++      modelPath.c_str(), reportTfLiteError, errorBuffer.get());
++  if (model == nullptr) {
++    std::string detail = errorBuffer->take();
++    throw std::runtime_error(detail.empty()
++                                 ? "Failed to create TFLite model from file!"
++                                 : "Failed to create TFLite model from file! LiteRT: " + detail);
++  }
++  return createInterpreterModel(model, nullptr, delegates, errorBuffer);
  }
+ 
+ } // namespace margelo::nitro::tflite
+diff --git a/cpp/HybridTfliteModule.hpp b/cpp/HybridTfliteModule.hpp
+index 1fd2a7369f1a16709dd914a8c64c781e1349d75d..07e7ae8d67506ce57332d61ec877b5c6d1e3f129 100644
+--- a/cpp/HybridTfliteModule.hpp
++++ b/cpp/HybridTfliteModule.hpp
+@@ -13,6 +13,9 @@ public:
+   std::shared_ptr<HybridTfliteModelSpec>
+   createModel(const std::shared_ptr<ArrayBuffer>& modelData,
+               const std::vector<TensorflowModelDelegate>& delegates) override;
++  std::shared_ptr<HybridTfliteModelSpec>
++  createModelFromFile(const std::string& modelPath,
++                      const std::vector<TensorflowModelDelegate>& delegates) override;
+ };
  
  } // namespace margelo::nitro::tflite
 diff --git a/cpp/TfliteHelpers.cpp b/cpp/TfliteHelpers.cpp
@@ -298,3 +804,65 @@ index 9f931f93a3f9bf9fb801980fca5ed8a59bd6b8f1..30f5a8880126b081b99ac7b314958eca
      case kTfLiteFloat32:
        return sizeof(float32_t);
      case kTfLiteInt32:
+diff --git a/nitrogen/generated/shared/c++/HybridTfliteModuleSpec.cpp b/nitrogen/generated/shared/c++/HybridTfliteModuleSpec.cpp
+index 633bada570ae1ccfc025d8508d1c10bdd8df7c55..3adf51050dc5d46a319dac2b72c0a02c2e5a0c91 100644
+--- a/nitrogen/generated/shared/c++/HybridTfliteModuleSpec.cpp
++++ b/nitrogen/generated/shared/c++/HybridTfliteModuleSpec.cpp
+@@ -15,6 +15,7 @@ namespace margelo::nitro::tflite {
+     // load custom methods/properties
+     registerHybrids(this, [](Prototype& prototype) {
+       prototype.registerHybridMethod("createModel", &HybridTfliteModuleSpec::createModel);
++      prototype.registerHybridMethod("createModelFromFile", &HybridTfliteModuleSpec::createModelFromFile);
+     });
+   }
+ 
+diff --git a/nitrogen/generated/shared/c++/HybridTfliteModuleSpec.hpp b/nitrogen/generated/shared/c++/HybridTfliteModuleSpec.hpp
+index d1f6a7c49df3cf8c30ee1a2e5d15024a397bcbe4..0584bec1d676a7403596d933eee7127b77ebbbe3 100644
+--- a/nitrogen/generated/shared/c++/HybridTfliteModuleSpec.hpp
++++ b/nitrogen/generated/shared/c++/HybridTfliteModuleSpec.hpp
+@@ -22,6 +22,7 @@ namespace margelo::nitro::tflite { enum class TensorflowModelDelegate; }
+ #include "HybridTfliteModelSpec.hpp"
+ #include <NitroModules/ArrayBuffer.hpp>
+ #include "TensorflowModelDelegate.hpp"
++#include <string>
+ #include <vector>
+ 
+ namespace margelo::nitro::tflite {
+@@ -56,6 +57,7 @@ namespace margelo::nitro::tflite {
+     public:
+       // Methods
+       virtual std::shared_ptr<HybridTfliteModelSpec> createModel(const std::shared_ptr<ArrayBuffer>& modelData, const std::vector<TensorflowModelDelegate>& delegates) = 0;
++      virtual std::shared_ptr<HybridTfliteModelSpec> createModelFromFile(const std::string& modelPath, const std::vector<TensorflowModelDelegate>& delegates) = 0;
+ 
+     protected:
+       // Hybrid Setup
+diff --git a/src/loadTensorflowModel.ts b/src/loadTensorflowModel.ts
+index 04cf0b3e60c611d85763e7194a2b28ecb1cfe5cd..51b2746fa8cc9e4015c1332d0736b7b03dca2dda 100644
+--- a/src/loadTensorflowModel.ts
++++ b/src/loadTensorflowModel.ts
+@@ -42,6 +42,10 @@ export async function loadTensorflowModel(
+       'TFLite: Invalid source passed! Source should be either a React Native require(..) or a `{ url: string }` object!'
+     )
+   }
++  if (uri.startsWith('file://')) {
++    const filePath = decodeURIComponent(uri.slice('file://'.length))
++    return tfliteModule.createModelFromFile(filePath, delegates)
++  }
+   const data = await assetLoader.loadAsset(uri)
+   return tfliteModule.createModel(data, delegates)
+ }
+diff --git a/src/specs/Tflite.nitro.ts b/src/specs/Tflite.nitro.ts
+index 8eca06ca593ff357f72e45be017f226ad29d43bc..06f7bcc540e6749734121b104cdfeddb279427b9 100644
+--- a/src/specs/Tflite.nitro.ts
++++ b/src/specs/Tflite.nitro.ts
+@@ -58,6 +58,10 @@ export interface TfliteModule
+     modelData: ArrayBuffer,
+     delegates: TensorflowModelDelegate[]
+   ): TfliteModel
++  createModelFromFile(
++    modelPath: string,
++    delegates: TensorflowModelDelegate[]
++  ): TfliteModel
+ }
+ 
+ export interface AssetLoader

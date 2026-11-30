@@ -87,10 +87,11 @@ async function checkExif(): Promise<DelegateDump['p1Exif']> {
   }
   try {
     const fixture = exifCase();
-    const decoded = await decodePhoto(await uriFor(moduleId), 1);
+    const spec = readPreprocessingSpec(fixture.preprocessing);
+    const decoded = await decodePhoto(await uriFor(moduleId), spec.decodeMinWidth ?? 448);
     const tensor = preprocessImage(
       { width: decoded.width, height: decoded.height, rgb: decoded.rgb },
-      readPreprocessingSpec(fixture.preprocessing),
+      spec,
     );
     if (!(tensor.data instanceof Float32Array)) {
       return { status: 'fail', detail: 'Preprocessing nie zwrócił float32.' };
