@@ -2,17 +2,14 @@ import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import * as expoCamera from 'expo-camera';
 import { useCameraPermissions } from 'expo-camera';
 import { launchImageLibraryAsync } from 'expo-image-picker';
-import { router } from 'expo-router';
 
-import type { SpeciesSql, SqlValue } from '@/core/db/sql-db';
-import { setSpeciesDb } from '@/infra/db/species-db';
+import { messagesFor } from '@/core/i18n';
 import { settingsStore } from '@/infra/settings/use-settings-store';
 import { ScannerScreen } from '@/screens/scanner';
 
 describe('ScannerScreen', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    setSpeciesDb(null);
     settingsStore.setState({ theme: 'light', englishEnabled: false });
   });
 
@@ -146,107 +143,25 @@ describe('ScannerScreen', () => {
     expect(analyzeBtn.props.accessibilityState?.disabled).toBe(false);
   });
 
-  it('opens triage modal with candidate hypothesis and deadly lookalike crimson banner pointing to real pairId', async () => {
+  it('tells the forager that recognition is unavailable and invents no species', async () => {
     await render(<ScannerScreen />);
 
-    // Zrób zdjęcie i naciśnij Analizuj
     await fireEvent.press(screen.getByTestId('shutter-button'));
     await fireEvent.press(screen.getByTestId('analyze-button'));
 
     expect(screen.getByTestId('triage-modal')).toBeTruthy();
-    expect(screen.getByText('Triage Diagnostyczny')).toBeTruthy();
-    expect(screen.getByTestId('candidate-card')).toBeTruthy();
-    expect(screen.getByText('Czubajka kania')).toBeTruthy();
-    expect(screen.getByText('Macrolepiota procera')).toBeTruthy();
-    expect(screen.getByText(/96%/)).toBeTruthy();
+    expect(screen.getByTestId('recognition-unavailable')).toBeTruthy();
+    expect(screen.getByText(messagesFor(false).scanner.unavailable)).toBeTruthy();
+    expect(screen.getByText(messagesFor(false).scanner.triageTitle)).toBeTruthy();
 
-    // Karmazynowy baner ostrzeżenia śmiertelnego
-    expect(screen.getByTestId('deadly-risk-banner')).toBeTruthy();
-    expect(screen.getByText('Śmiertelne niebezpieczeństwo!')).toBeTruthy();
-    expect(screen.getAllByText(/Muchomor sromotnikowy/).length).toBeGreaterThan(0);
-
-    // Przycisk porównania 1:1 kieruje do /look-alikes/{pairId} z przyrostkiem __0 odpowiadającym bazie
-    const compareBtn = screen.getByTestId('compare-lookalike-button');
-    await fireEvent.press(compareBtn);
-    expect(router.push).toHaveBeenCalledWith(
-      '/look-alikes/macrolepiota_procera__amanita_phalloides__0',
-    );
-  });
-
-  it('extracts deadly lookalike from real database query when present', async () => {
-    const mockDb: SpeciesSql = {
-      exec: () => {},
-      run: () => {},
-      all: <T extends Record<string, SqlValue>>(sql: string): T[] => {
-        if (sql.includes('FROM species WHERE id = ?')) {
-          return [
-            {
-              id: 'macrolepiota_procera',
-              latin_name: 'Macrolepiota procera',
-              edibility: 'EDIBLE',
-              status_disputed: 0,
-              hymenophore: 'GILLS',
-            },
-          ] as unknown as T[];
-        }
-        if (sql.includes('FROM species_texts WHERE species_id = ?')) {
-          return [
-            {
-              species_id: 'macrolepiota_procera',
-              locale: 'pl',
-              name: 'Czubajka kania (z bazy)',
-              cap: 'Duży',
-              hymenophore: 'Blaszki',
-              stem: 'Zygzak',
-              flesh: 'Biały',
-              habitat: 'Las',
-              taste: 'Smaczny',
-            },
-          ] as unknown as T[];
-        }
-        if (sql.includes('FROM look_alike_pairs p')) {
-          return [
-            {
-              pair_id: 'macrolepiota_procera__amanita_phalloides__custom',
-              lookalike_id: 'amanita_phalloides',
-              lookalike_name: 'Muchomor sromotnikowy (DB)',
-              lookalike_latin: 'Amanita phalloides',
-              lookalike_edibility: 'DEADLY_POISONOUS',
-              fatal: 1,
-              review_status: 'approved',
-              traits: 'Pochwa i ruchomy pierścień',
-            },
-          ] as unknown as T[];
-        }
-        return [] as T[];
-      },
-    };
-
-    setSpeciesDb(mockDb);
-
-    await render(<ScannerScreen />);
-    await fireEvent.press(screen.getByTestId('shutter-button'));
-    await fireEvent.press(screen.getByTestId('analyze-button'));
-
-    expect(screen.getByText('Czubajka kania (z bazy)')).toBeTruthy();
-    expect(screen.getAllByText(/Muchomor sromotnikowy \(DB\)/).length).toBeGreaterThan(0);
-
-    const compareBtn = screen.getByTestId('compare-lookalike-button');
-    await fireEvent.press(compareBtn);
-    expect(router.push).toHaveBeenCalledWith(
-      '/look-alikes/macrolepiota_procera__amanita_phalloides__custom',
-    );
-  });
-
-  it('navigates to species card from triage modal', async () => {
-    await render(<ScannerScreen />);
-
-    await fireEvent.press(screen.getByTestId('shutter-button'));
-    await fireEvent.press(screen.getByTestId('analyze-button'));
-
-    const viewCardBtn = screen.getByTestId('view-species-card-button');
-    await fireEvent.press(viewCardBtn);
-    expect(router.push).toHaveBeenCalledWith('/species/macrolepiota_procera');
+    expect(screen.queryByText('Macrolepiota procera')).toBeNull();
+    expect(screen.queryByText('Czubajka kania')).toBeNull();
+    expect(screen.queryByText(/96%/)).toBeNull();
+    expect(screen.queryByText(/% zgodności/)).toBeNull();
+    expect(screen.queryByText('Jadalny')).toBeNull();
+    expect(screen.queryByTestId('candidate-card')).toBeNull();
+    expect(screen.queryByTestId('deadly-risk-banner')).toBeNull();
+    expect(screen.queryByText('Śmiertelne niebezpieczeństwo!')).toBeNull();
   });
 
   it('resets scanner when scan again button is pressed in triage modal', async () => {
@@ -292,10 +207,11 @@ describe('ScannerScreen', () => {
     await fireEvent.press(screen.getByTestId('shutter-button'));
     await fireEvent.press(screen.getByTestId('analyze-button'));
 
-    expect(screen.getByText('Diagnostic Triage')).toBeTruthy();
-    expect(screen.getByText('Parasol mushroom')).toBeTruthy();
-    expect(screen.getByText('Deadly danger!')).toBeTruthy();
-    expect(screen.getByText('Compare look-alikes 1:1')).toBeTruthy();
-    expect(screen.getByText('View full card in Atlas')).toBeTruthy();
+    expect(screen.getByText(messagesFor(true).scanner.triageTitle)).toBeTruthy();
+    expect(screen.getByText(messagesFor(true).scanner.unavailable)).toBeTruthy();
+    expect(screen.queryByText('Parasol mushroom')).toBeNull();
+    expect(screen.queryByText('Macrolepiota procera')).toBeNull();
+    expect(screen.queryByText(/96%/)).toBeNull();
+    expect(screen.queryByText('Deadly danger!')).toBeNull();
   });
 });

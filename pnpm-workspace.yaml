@@ -18,6 +18,11 @@ overrides:
   handlebars: 4.7.10
   zod: ^4.6.6
   node-forge: 1.4.1
+  # GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f
+  'cross-spawn@>=7.0.0 <7.1.1': 7.1.1
+  # GHSA-37g9-w4hg-h9qr
+  'ws@>=8.0.0 <8.23.0': 8.23.0
+  'ws@>=7.0.0 <7.5.14': 7.5.14
 
 patchedDependencies:
   react-native-fast-tflite@3.0.1: patches/react-native-fast-tflite@3.0.1.patch
