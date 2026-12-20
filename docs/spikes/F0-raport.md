@@ -109,7 +109,7 @@ P1 jest testem Jest i `python -m unittest ml.tests.test_p1_fixtures`. Nie jest p
 Expo Go tego modułu nie załaduje. Liczby spike'a B mają pochodzić z release, nie z Metro. Profile EAS `development` i `preview` ustawiają `EXPO_PUBLIC_DEV_TOOLS=1` i składają APK release, więc ekran jest w telefonie. Profil `production` flagi nie dostaje, a Metro wycina `src/app/dev`.
 
 1. Zbuduj APK: `eas build -p android --profile preview` (albo `development`) i zainstaluj je na telefonie.
-2. Otwórz Ustawienia (nagłówek Dziennika, Pomocy albo Profilu, a na Atlasie przycisk w ekranie) i wejdź w „Narzędzia deweloperskie” → „Spike dekodera”. Deep link na tym buildzie: `adb shell am start -a android.intent.action.VIEW -d "grzybobranie://dev/decoder" com.grzybobranie.ai`.
+2. Otwórz Ustawienia (nagłówek Dziennika, Pomocy albo Profilu, a na Atlasie przycisk w ekranie) i wejdź w „Narzędzia deweloperskie” → „Spike dekodera”. Deep link na tym buildzie: `adb shell am start -a android.intent.action.VIEW -d "grzybobranie://dev/decoder" dev.astigmatic.grzybobranieai`.
 3. Zrób albo wybierz **trzy** zdjęcia w pełnej rozdzielczości. Nie kadruje ich edytor, a jakość jest ustawiona na maksimum. Wybór z galerii i tak może skopiować plik; nie ustawiamy maksymalnego boku.
 4. Wybierz liczbę przebiegów: 1, 5, 10 albo 20. Domyślnie 10. Naciśnij „Dekoduj serię”. Te same trzy zdjęcia idą po kolei tyle razy. W trakcie serii start jest wyłączony. „Anuluj serię” przerywa przed kolejnym przebiegiem; bieżący dobiega końca.
 5. Przytrzymaj raport albo udostępnij go jako `spike-b-dekoder.txt`. Jeśli proces zniknie i raportu nie ma, w rubryce „proces ubity” wpisz „tak”.
@@ -187,7 +187,7 @@ Paczka `0.2.0-rc1-test` nie jest w gicie. Na builderze EAS, przy `EXPO_PUBLIC_DE
 
 Profil `production` nie ustawia `EXPO_PUBLIC_DEV_TOOLS`, Metro nie podmienia zaślepki na wagi i zdjęcia, a trasy `src/app/dev` wycina. Inferencja idzie na CPU (`react-native-fast-tflite` 3.0.1, pusta lista delegatów: bez NNAPI i bez GPU). Bibliotek GPU nie ma w pluginie, bo zostałyby też w produkcji.
 
-Ekran: Ustawienia → „Narzędzia deweloperskie” → „Spike inferencji”. Deep link: `adb shell am start -a android.intent.action.VIEW -d "grzybobranie://dev/inference" com.grzybobranie.ai`.
+Ekran: Ustawienia → „Narzędzia deweloperskie” → „Spike inferencji”. Deep link: `adb shell am start -a android.intent.action.VIEW -d "grzybobranie://dev/inference" dev.astigmatic.grzybobranieai`.
 
 ### Jak zmierzyć na telefonie
 
@@ -228,7 +228,7 @@ Expo Go nie jest pomiarem tej bazy. Liczby mają pochodzić z APK release, nie z
 `assets/db/species.db` nie jest w gicie. Na builderze EAS skrypt `eas-build-post-install` odpala `pnpm build:species` i Metro wkłada ten plik do paczki. Aplikacja kopiuje go do katalogu SQLite przy pierwszym otwarciu, gdy lokalny plik jest pusty albo jest siewem z `donor-cards.json`. Bez tego kroku baza byłaby siewem, a ekran pokazałby źródło `fallback`.
 
 1. W WSL, w katalogu repozytorium: `git pull`, żeby lokalna kopia miała ten ekran i hook builda. Potem `eas build -p android --profile preview` i zainstaluj APK. Nie buduj ze starego drzewa.
-2. Otwórz Ustawienia i wejdź w „Narzędzia deweloperskie” → „Spike FTS5”. Deep link: `adb shell am start -a android.intent.action.VIEW -d "grzybobranie://dev/fts" com.grzybobranie.ai`.
+2. Otwórz Ustawienia i wejdź w „Narzędzia deweloperskie” → „Spike FTS5”. Deep link: `adb shell am start -a android.intent.action.VIEW -d "grzybobranie://dev/fts" dev.astigmatic.grzybobranieai`.
 3. Zapisz źródło, liczbę gatunków, liczbę wierszy `species_fts`, wersję treści i czas pierwszego otwarcia. Wiersz „Baza otwiera się z assetu” zalicz tylko wtedy, gdy źródło to `asset`. `fallback` znaczy siew z `donor-cards.json` i nie jest tym zaliczeniem. Liczby bierz z ekranu. Nie wpisuj tu liczby z pamięci.
 4. Pierwsze uruchomienie po instalacji może wliczać kopiowanie assetu w czas otwarcia (ekran mówi, czy to otwarcie kopiowało). Drugi zimny start otwiera już skopiowany plik. Oba, przy źródle `asset`, znaczą że baza jest z assetu. Do tabeli wpisz czas, który jest na ekranie, i dopisz, czy to było pierwsze uruchomienie.
 5. Seria domyślnie 20. Ta liczba to ile razy leci cała stała lista zapytań (`bor`, `borowik`, `kania`, `muśchomor`, `muchomor`, `pieprznik`, `kł`, `gaska`, `czubajka`, `zasłonak`). Każde wywołanie to `searchSpecies` z limitem 30, ta sama ścieżka co Atlas. Czas ściany jest z `performance.now` i obejmuje tylko to wywołanie.
