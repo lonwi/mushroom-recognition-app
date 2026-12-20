@@ -42,7 +42,7 @@
       "android": {
         "track": "internal",
         "releaseStatus": "draft",
-        "applicationId": "com.grzybobranie.ai"
+        "applicationId": "dev.astigmatic.grzybobranieai"
       }
     }
   }
